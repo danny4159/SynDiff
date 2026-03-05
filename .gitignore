@@ -1,4 +1,9 @@
 *.pyc
 *pycache*
+*.mat
+*.json
 saved_info/*
 saved_info
+SynDiff_synthrad_data/
+SynDiff_synthrad_cbct-ct_brain/
+results/

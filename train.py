@@ -5,6 +5,7 @@ import torch
 import numpy as np
 
 import os
+from datetime import datetime
 
 import torch.autograd as autograd
 import torch.nn as nn
@@ -19,13 +20,25 @@ from torch.multiprocessing import Process
 import torch.distributed as dist
 import shutil
 from skimage.metrics import peak_signal_noise_ratio as psnr
+from torch.utils.tensorboard import SummaryWriter
 
+
+
+def load_checkpoint(path, map_location):
+    # PyTorch >=2.6 defaults to weights_only=True, which breaks full
+    # checkpoints containing optimizer/scheduler states and argparse.Namespace.
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
 
 
 def copy_source(file, output_dir):
     shutil.copyfile(file, os.path.join(output_dir, os.path.basename(file)))
             
 def broadcast_params(params):
+    if not dist.is_available() or not dist.is_initialized():
+        return
     for param in params:
         dist.broadcast(param.data, src=0)
 
@@ -166,6 +179,38 @@ def sample_posterior(coefficients, x_0,x_t, t):
     
     return sample_x_pos
 
+def extract_slice(tensor, slice_idx=31):
+    """
+    Extract a 2D slice from 3D or 4D tensor.
+    If tensor is 5D (batch, channel, depth, height, width), extract slice at depth index.
+    If tensor is 4D (batch, channel, height, width), return as is.
+    """
+    if tensor.ndim == 5:  # (batch, channel, depth, height, width)
+        return tensor[:, :, slice_idx, :, :]
+    else:  # (batch, channel, height, width)
+        return tensor
+
+def create_slice_grid(mr, ct, output, slice_idx=0):
+    """
+    Create a grid of MR, CT, and output images for visualization.
+    Input shape: (batch, channel, height, width)
+    Returns a batch of concatenated images along the width dimension.
+    """
+    # For 4D input (batch, channel, height, width), just concatenate
+    # slice_idx is ignored for 4D input
+    if mr.ndim == 4:  # Already 2D slices
+        mr_slice = mr
+        ct_slice = ct
+        output_slice = output
+    else:  # 5D input, extract slice
+        mr_slice = extract_slice(mr, slice_idx)
+        ct_slice = extract_slice(ct, slice_idx)
+        output_slice = extract_slice(output, slice_idx)
+
+    # Concatenate along width dimension (axis=-1)
+    grid = torch.cat([mr_slice, ct_slice, output_slice], dim=-1)
+    return grid
+
 def sample_from_model(coefficients, generator, n_time, x_init, T, opt):
     x = x_init[:,[0],:]
     source = x_init[:,[1],:]
@@ -183,47 +228,60 @@ def sample_from_model(coefficients, generator, n_time, x_init, T, opt):
 
 #%%
 def train_syndiff(rank, gpu, args):
+    import time
+    start_time = time.time()
 
-    
     from backbones.discriminator import Discriminator_small, Discriminator_large
-    
+
     from backbones.ncsnpp_generator_adagn import NCSNpp
-    
-    import backbones.generator_resnet 
-    
-    
+
+    import backbones.generator_resnet
+
+
     from utils.EMA import EMA
-    
+
     #rank = args.node_rank * args.num_process_per_node + gpu
-    
+
     torch.manual_seed(args.seed + rank)
     torch.cuda.manual_seed(args.seed + rank)
     torch.cuda.manual_seed_all(args.seed + rank)
     device = torch.device('cuda:{}'.format(gpu))
+
+    def log_time(msg):
+        elapsed = time.time() - start_time
+        print(f"[{elapsed:.2f}s] {msg}")
     
+    log_time("Initialized CUDA")
     batch_size = args.batch_size
-    
+
     nz = args.nz #latent dimension
+
+    log_time("Starting dataset creation")
+    dataset = CreateDatasetSynthesis(phase = "train", input_path = args.input_path, contrast1 = args.contrast1, contrast2 = args.contrast2, slice_as_sagittal=args.slice_as_sagittal)
+    dataset_val = CreateDatasetSynthesis(phase = "val", input_path = args.input_path, contrast1 = args.contrast1, contrast2 = args.contrast2, slice_as_sagittal=args.slice_as_sagittal )
+    log_time("Datasets created")
+
+
     
-
-    dataset = CreateDatasetSynthesis(phase = "train", input_path = args.input_path, contrast1 = args.contrast1, contrast2 = args.contrast2)
-    dataset_val = CreateDatasetSynthesis(phase = "val", input_path = args.input_path, contrast1 = args.contrast1, contrast2 = args.contrast2 )
-
-
-    
-    train_sampler = torch.utils.data.distributed.DistributedSampler(dataset,
-                                                                    num_replicas=args.world_size,
-                                                                    rank=rank)
+    if args.use_ddp:
+        train_sampler = torch.utils.data.distributed.DistributedSampler(
+            dataset, num_replicas=args.world_size, rank=rank
+        )
+    else:
+        train_sampler = None
     data_loader = torch.utils.data.DataLoader(dataset,
                                                batch_size=batch_size,
-                                               shuffle=False,
+                                               shuffle=(train_sampler is None),
                                                num_workers=4,
                                                pin_memory=True,
                                                sampler=train_sampler,
                                                drop_last = True)
-    val_sampler = torch.utils.data.distributed.DistributedSampler(dataset_val,
-                                                                    num_replicas=args.world_size,
-                                                                    rank=rank)
+    if args.use_ddp:
+        val_sampler = torch.utils.data.distributed.DistributedSampler(
+            dataset_val, num_replicas=args.world_size, rank=rank
+        )
+    else:
+        val_sampler = None
     data_loader_val = torch.utils.data.DataLoader(dataset_val,
                                                batch_size=batch_size,
                                                shuffle=False,
@@ -239,22 +297,28 @@ def train_syndiff(rank, gpu, args):
     to_range_0_1 = lambda x: (x + 1.) / 2.
 
     #networks performing reverse denoising
+    log_time("Creating gen_diffusive_1")
     gen_diffusive_1 = NCSNpp(args).to(device)
-    gen_diffusive_2 = NCSNpp(args).to(device)  
+    log_time("Creating gen_diffusive_2")
+    gen_diffusive_2 = NCSNpp(args).to(device)
+
     #networks performing translation
     args.num_channels=1
+    log_time("Creating gen_non_diffusive translators")
     gen_non_diffusive_1to2 = backbones.generator_resnet.define_G(netG='resnet_6blocks',gpu_ids=[gpu])
     gen_non_diffusive_2to1 = backbones.generator_resnet.define_G(netG='resnet_6blocks',gpu_ids=[gpu])
-    
-    disc_diffusive_1 = Discriminator_large(nc = 2, ngf = args.ngf, 
+
+    log_time("Creating discriminators")
+    disc_diffusive_1 = Discriminator_large(nc = 2, ngf = args.ngf,
                                    t_emb_dim = args.t_emb_dim,
                                    act=nn.LeakyReLU(0.2)).to(device)
-    disc_diffusive_2 = Discriminator_large(nc = 2, ngf = args.ngf, 
+    disc_diffusive_2 = Discriminator_large(nc = 2, ngf = args.ngf,
                                    t_emb_dim = args.t_emb_dim,
                                    act=nn.LeakyReLU(0.2)).to(device)
-    
+
     disc_non_diffusive_cycle1 = backbones.generator_resnet.define_D(gpu_ids=[gpu])
     disc_non_diffusive_cycle2 = backbones.generator_resnet.define_D(gpu_ids=[gpu])
+    log_time("All models created")
     
     broadcast_params(gen_diffusive_1.parameters())
     broadcast_params(gen_diffusive_2.parameters())
@@ -267,68 +331,93 @@ def train_syndiff(rank, gpu, args):
     broadcast_params(disc_non_diffusive_cycle1.parameters())
     broadcast_params(disc_non_diffusive_cycle2.parameters())
     
+    log_time("Creating optimizers")
     optimizer_disc_diffusive_1 = optim.Adam(disc_diffusive_1.parameters(), lr=args.lr_d, betas = (args.beta1, args.beta2))
     optimizer_disc_diffusive_2 = optim.Adam(disc_diffusive_2.parameters(), lr=args.lr_d, betas = (args.beta1, args.beta2))
-    
+
     optimizer_gen_diffusive_1 = optim.Adam(gen_diffusive_1.parameters(), lr=args.lr_g, betas = (args.beta1, args.beta2))
     optimizer_gen_diffusive_2 = optim.Adam(gen_diffusive_2.parameters(), lr=args.lr_g, betas = (args.beta1, args.beta2))
-    
+
     optimizer_gen_non_diffusive_1to2 = optim.Adam(gen_non_diffusive_1to2.parameters(), lr=args.lr_g, betas = (args.beta1, args.beta2))
     optimizer_gen_non_diffusive_2to1 = optim.Adam(gen_non_diffusive_2to1.parameters(), lr=args.lr_g, betas = (args.beta1, args.beta2))
 
     optimizer_disc_non_diffusive_cycle1 = optim.Adam(disc_non_diffusive_cycle1.parameters(), lr=args.lr_d, betas = (args.beta1, args.beta2))
-    optimizer_disc_non_diffusive_cycle2 = optim.Adam(disc_non_diffusive_cycle2.parameters(), lr=args.lr_d, betas = (args.beta1, args.beta2))    
-    
+    optimizer_disc_non_diffusive_cycle2 = optim.Adam(disc_non_diffusive_cycle2.parameters(), lr=args.lr_d, betas = (args.beta1, args.beta2))
+
+    log_time("Applying EMA" if args.use_ema else "Skipping EMA")
     if args.use_ema:
         optimizer_gen_diffusive_1 = EMA(optimizer_gen_diffusive_1, ema_decay=args.ema_decay)
         optimizer_gen_diffusive_2 = EMA(optimizer_gen_diffusive_2, ema_decay=args.ema_decay)
         optimizer_gen_non_diffusive_1to2 = EMA(optimizer_gen_non_diffusive_1to2, ema_decay=args.ema_decay)
         optimizer_gen_non_diffusive_2to1 = EMA(optimizer_gen_non_diffusive_2to1, ema_decay=args.ema_decay)
-        
+
+    log_time("Creating LR schedulers")
     scheduler_gen_diffusive_1 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_gen_diffusive_1, args.num_epoch, eta_min=1e-5)
     scheduler_gen_diffusive_2 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_gen_diffusive_2, args.num_epoch, eta_min=1e-5)
     scheduler_gen_non_diffusive_1to2 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_gen_non_diffusive_1to2, args.num_epoch, eta_min=1e-5)
-    scheduler_gen_non_diffusive_2to1 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_gen_non_diffusive_2to1, args.num_epoch, eta_min=1e-5)    
-    
+    scheduler_gen_non_diffusive_2to1 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_gen_non_diffusive_2to1, args.num_epoch, eta_min=1e-5)
+
     scheduler_disc_diffusive_1 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_disc_diffusive_1, args.num_epoch, eta_min=1e-5)
     scheduler_disc_diffusive_2 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_disc_diffusive_2, args.num_epoch, eta_min=1e-5)
 
     scheduler_disc_non_diffusive_cycle1 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_disc_non_diffusive_cycle1, args.num_epoch, eta_min=1e-5)
     scheduler_disc_non_diffusive_cycle2 = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer_disc_non_diffusive_cycle2, args.num_epoch, eta_min=1e-5)
+    log_time("All optimizers and schedulers ready")
     
     
     
-    #ddp
-    gen_diffusive_1 = nn.parallel.DistributedDataParallel(gen_diffusive_1, device_ids=[gpu])
-    gen_diffusive_2 = nn.parallel.DistributedDataParallel(gen_diffusive_2, device_ids=[gpu])
-    gen_non_diffusive_1to2 = nn.parallel.DistributedDataParallel(gen_non_diffusive_1to2, device_ids=[gpu])
-    gen_non_diffusive_2to1 = nn.parallel.DistributedDataParallel(gen_non_diffusive_2to1, device_ids=[gpu])    
-    disc_diffusive_1 = nn.parallel.DistributedDataParallel(disc_diffusive_1, device_ids=[gpu])
-    disc_diffusive_2 = nn.parallel.DistributedDataParallel(disc_diffusive_2, device_ids=[gpu])
+    log_time("Applying DDP" if args.use_ddp else "Skipping DDP (single GPU)")
+    if args.use_ddp:
+        #ddp
+        gen_diffusive_1 = nn.parallel.DistributedDataParallel(gen_diffusive_1, device_ids=[gpu])
+        gen_diffusive_2 = nn.parallel.DistributedDataParallel(gen_diffusive_2, device_ids=[gpu])
+        gen_non_diffusive_1to2 = nn.parallel.DistributedDataParallel(gen_non_diffusive_1to2, device_ids=[gpu])
+        gen_non_diffusive_2to1 = nn.parallel.DistributedDataParallel(gen_non_diffusive_2to1, device_ids=[gpu])
+        disc_diffusive_1 = nn.parallel.DistributedDataParallel(disc_diffusive_1, device_ids=[gpu])
+        disc_diffusive_2 = nn.parallel.DistributedDataParallel(disc_diffusive_2, device_ids=[gpu])
 
-    disc_non_diffusive_cycle1 = nn.parallel.DistributedDataParallel(disc_non_diffusive_cycle1, device_ids=[gpu])
-    disc_non_diffusive_cycle2 = nn.parallel.DistributedDataParallel(disc_non_diffusive_cycle2, device_ids=[gpu])
+        disc_non_diffusive_cycle1 = nn.parallel.DistributedDataParallel(disc_non_diffusive_cycle1, device_ids=[gpu])
+        disc_non_diffusive_cycle2 = nn.parallel.DistributedDataParallel(disc_non_diffusive_cycle2, device_ids=[gpu])
     
     exp = args.exp
     output_path = args.output_path
 
-    exp_path = os.path.join(output_path,exp)
+    # Create timestamped folder for new runs, or reuse provided path for resume.
+    if args.resume and args.resume_path:
+        exp_path = args.resume_path
+    else:
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        exp_path = os.path.join(output_path, exp, timestamp)
+    log_time("Setting up experiment directory and TensorBoard")
     if rank == 0:
         if not os.path.exists(exp_path):
             os.makedirs(exp_path)
             copy_source(__file__, exp_path)
             shutil.copytree('./backbones', os.path.join(exp_path, 'backbones'))
-    
-    
+
+        print(f"Experiment path: {exp_path}")
+
+        # Initialize TensorBoard SummaryWriter
+        log_dir = os.path.join(exp_path, 'tensorboard')
+        writer = SummaryWriter(log_dir)
+    else:
+        writer = None
+
+    log_time("Computing diffusion coefficients")
     coeff = Diffusion_Coefficients(args, device)
     pos_coeff = Posterior_Coefficients(args, device)
     T = get_time_schedule(args, device)
+    log_time("Ready to start training!")
     
+    log_time("Loading checkpoint" if args.resume else "Starting fresh training")
     if args.resume:
         checkpoint_file = os.path.join(exp_path, 'content.pth')
-        checkpoint = torch.load(checkpoint_file, map_location=device)
+        if not os.path.exists(checkpoint_file):
+            raise FileNotFoundError(f"Resume checkpoint not found: {checkpoint_file}")
+        checkpoint = load_checkpoint(checkpoint_file, map_location=device)
         init_epoch = checkpoint['epoch']
         epoch = init_epoch
+        log_time(f"Resumed from epoch {init_epoch}")
         gen_diffusive_1.load_state_dict(checkpoint['gen_diffusive_1_dict'])
         gen_diffusive_2.load_state_dict(checkpoint['gen_diffusive_2_dict'])
         gen_non_diffusive_1to2.load_state_dict(checkpoint['gen_non_diffusive_1to2_dict'])
@@ -364,10 +453,14 @@ def train_syndiff(rank, gpu, args):
                   .format(checkpoint['epoch']))
     else:
         global_step, epoch, init_epoch = 0, 0, 0
-    
-    
+
+    # Track best checkpoints (epoch -> avg PSNR)
+    best_checkpoints = {}  # {epoch: psnr_score}
+
+    log_time(f"Starting epoch loop: {init_epoch} to {args.num_epoch}")
     for epoch in range(init_epoch, args.num_epoch+1):
-        train_sampler.set_epoch(epoch)
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
        
         for iteration, (x1, x2) in enumerate(data_loader):
             for p in disc_diffusive_1.parameters():  
@@ -593,6 +686,15 @@ def train_syndiff(rank, gpu, args):
             if iteration % 100 == 0:
                 if rank == 0:
                     print('epoch {} iteration{}, G-Cycle: {}, G-L1: {}, G-Adv: {}, G-cycle-Adv: {}, G-Sum: {}, D Loss: {}, D_cycle Loss: {}'.format(epoch,iteration, errG_cycle.item(), errG_L1.item(),  errG_adv.item(), errG_cycle_adv.item(), errG.item(), errD.item(), errD_cycle.item()))
+
+                    # Log training losses to TensorBoard
+                    writer.add_scalar('Loss/G_Cycle', errG_cycle.item(), global_step)
+                    writer.add_scalar('Loss/G_L1', errG_L1.item(), global_step)
+                    writer.add_scalar('Loss/G_Adv', errG_adv.item(), global_step)
+                    writer.add_scalar('Loss/G_cycle_Adv', errG_cycle_adv.item(), global_step)
+                    writer.add_scalar('Loss/G_Total', errG.item(), global_step)
+                    writer.add_scalar('Loss/D', errD.item(), global_step)
+                    writer.add_scalar('Loss/D_cycle', errD_cycle.item(), global_step)
         
         if not args.no_lr_decay:
             
@@ -655,78 +757,163 @@ def train_syndiff(rank, gpu, args):
                     
                     torch.save(content, os.path.join(exp_path, 'content.pth'))
                 
-            if epoch % args.save_ckpt_every == 0:
-                if args.use_ema:
-                    optimizer_gen_diffusive_1.swap_parameters_with_ema(store_params_in_ema=True)
-                    optimizer_gen_diffusive_2.swap_parameters_with_ema(store_params_in_ema=True)
-                    optimizer_gen_non_diffusive_1to2.swap_parameters_with_ema(store_params_in_ema=True)
-                    optimizer_gen_non_diffusive_2to1.swap_parameters_with_ema(store_params_in_ema=True)                    
-                torch.save(gen_diffusive_1.state_dict(), os.path.join(exp_path, 'gen_diffusive_1_{}.pth'.format(epoch)))
-                torch.save(gen_diffusive_2.state_dict(), os.path.join(exp_path, 'gen_diffusive_2_{}.pth'.format(epoch)))
-                torch.save(gen_non_diffusive_1to2.state_dict(), os.path.join(exp_path, 'gen_non_diffusive_1to2_{}.pth'.format(epoch)))
-                torch.save(gen_non_diffusive_2to1.state_dict(), os.path.join(exp_path, 'gen_non_diffusive_2to1_{}.pth'.format(epoch)))                
+            # Checkpoint saving is now done during validation based on best metrics (top 5 epochs by PSNR)
+
+
+        for iteration, (x_val , y_val) in enumerate(data_loader_val):
+
+            real_data = x_val.to(device, non_blocking=True)
+            source_data = y_val.to(device, non_blocking=True)
+
+            x1_t = torch.cat((torch.randn_like(real_data),source_data),axis=1)
+            #diffusion steps
+            fake_sample1 = sample_from_model(pos_coeff, gen_diffusive_1, args.num_timesteps, x1_t, T, args)
+
+            # Keep original for image visualization
+            fake_sample1_img = fake_sample1.clone()
+            source_data_img = source_data.clone()
+            real_data_img = real_data.clone()
+
+            fake_sample1 = to_range_0_1(fake_sample1) ; fake_sample1 = fake_sample1/fake_sample1.mean()
+            real_data = to_range_0_1(real_data) ; real_data = real_data/real_data.mean()
+
+            fake_sample1_np=fake_sample1.cpu().numpy()
+            real_data_np=real_data.cpu().numpy()
+            val_l1_loss[0,epoch,iteration]=abs(fake_sample1_np -real_data_np).mean()
+
+            val_psnr_values[0,epoch, iteration] = psnr(real_data_np,fake_sample1_np, data_range=real_data_np.max())
+
+            # Visualize mid-dataset batch slice on TensorBoard (not first batch)
+            if rank == 0 and iteration == 4:  # Select 5th batch (middle part of dataset)
+                fake_sample1_img = to_range_0_1(fake_sample1_img)
+                source_data_img = to_range_0_1(source_data_img)
+                real_data_img = to_range_0_1(real_data_img)
+
+                # Use first sample in batch for visualization
+                grid_img = create_slice_grid(real_data_img[:1], source_data_img[:1], fake_sample1_img[:1], slice_idx=0)
+                writer.add_images(f'Validation/MR_CT_Output_Direction1', grid_img, epoch, dataformats='NCHW')
+
+                # Log metrics
+                writer.add_scalar('Validation/L1_Loss_Direction1', val_l1_loss[0,epoch,iteration], epoch)
+                writer.add_scalar('Validation/PSNR_Direction1', val_psnr_values[0,epoch, iteration], epoch)
+
+        for iteration, (y_val , x_val) in enumerate(data_loader_val):
+
+            real_data = x_val.to(device, non_blocking=True)
+            source_data = y_val.to(device, non_blocking=True)
+
+            x2_t = torch.cat((torch.randn_like(real_data),source_data),axis=1)
+            #diffusion steps
+            fake_sample1 = sample_from_model(pos_coeff, gen_diffusive_2, args.num_timesteps, x2_t, T, args)
+
+            # Keep original for image visualization
+            fake_sample1_img = fake_sample1.clone()
+            source_data_img = source_data.clone()
+            real_data_img = real_data.clone()
+
+            fake_sample1 = to_range_0_1(fake_sample1) ; fake_sample1 = fake_sample1/fake_sample1.mean()
+            real_data = to_range_0_1(real_data) ; real_data = real_data/real_data.mean()
+
+            fake_sample1_np=fake_sample1.cpu().numpy()
+            real_data_np=real_data.cpu().numpy()
+            val_l1_loss[1,epoch,iteration]=abs(fake_sample1_np -real_data_np).mean()
+
+            val_psnr_values[1,epoch, iteration] = psnr(real_data_np,fake_sample1_np, data_range=real_data_np.max())
+
+            # Visualize mid-dataset batch slice on TensorBoard (not first batch)
+            if rank == 0 and iteration == 4:  # Select 5th batch (middle part of dataset)
+                fake_sample1_img = to_range_0_1(fake_sample1_img)
+                source_data_img = to_range_0_1(source_data_img)
+                real_data_img = to_range_0_1(real_data_img)
+
+                # Use first sample in batch for visualization
+                grid_img = create_slice_grid(real_data_img[:1], source_data_img[:1], fake_sample1_img[:1], slice_idx=0)
+                writer.add_images(f'Validation/MR_CT_Output_Direction2', grid_img, epoch, dataformats='NCHW')
+
+                # Log metrics
+                writer.add_scalar('Validation/L1_Loss_Direction2', val_l1_loss[1,epoch,iteration], epoch)
+                writer.add_scalar('Validation/PSNR_Direction2', val_psnr_values[1,epoch, iteration], epoch)
+
+        if rank == 0:
+            val_psnr_dir1 = np.nanmean(val_psnr_values[0,epoch,:])
+            val_psnr_dir2 = np.nanmean(val_psnr_values[1,epoch,:])
+            avg_psnr = (val_psnr_dir1 + val_psnr_dir2) / 2.0
+            print(f"Direction 1 PSNR: {val_psnr_dir1}")
+            print(f"Direction 2 PSNR: {val_psnr_dir2}")
+            print(f"Average PSNR: {avg_psnr}")
+
+            # Log average metrics per epoch
+            writer.add_scalar('Validation/Avg_PSNR_Direction1', val_psnr_dir1, epoch)
+            writer.add_scalar('Validation/Avg_PSNR_Direction2', val_psnr_dir2, epoch)
+            writer.add_scalar('Validation/Avg_PSNR', avg_psnr, epoch)
+            writer.add_scalar('Validation/Avg_L1_Direction1', np.nanmean(val_l1_loss[0,epoch,:]), epoch)
+            writer.add_scalar('Validation/Avg_L1_Direction2', np.nanmean(val_l1_loss[1,epoch,:]), epoch)
+            writer.flush()
+
+            # Save best checkpoints (top 5 based on average PSNR)
+            best_checkpoints[epoch] = avg_psnr
+
+            # Sort by PSNR score (descending)
+            sorted_checkpoints = sorted(best_checkpoints.items(), key=lambda x: x[1], reverse=True)
+
+            # Keep only top 5
+            top_5 = sorted_checkpoints[:5]
+            top_5_epochs = [e for e, _ in top_5]
+
+            # Save checkpoint if it's in top 5
+            if epoch in top_5_epochs:
                 if args.use_ema:
                     optimizer_gen_diffusive_1.swap_parameters_with_ema(store_params_in_ema=True)
                     optimizer_gen_diffusive_2.swap_parameters_with_ema(store_params_in_ema=True)
                     optimizer_gen_non_diffusive_1to2.swap_parameters_with_ema(store_params_in_ema=True)
                     optimizer_gen_non_diffusive_2to1.swap_parameters_with_ema(store_params_in_ema=True)
 
+                checkpoint_path = os.path.join(exp_path, f'best_ckpt_epoch_{epoch}_psnr_{avg_psnr:.4f}.pth')
+                torch.save(gen_diffusive_1.state_dict(), os.path.join(exp_path, f'gen_diffusive_1_best_{epoch}.pth'))
+                torch.save(gen_diffusive_2.state_dict(), os.path.join(exp_path, f'gen_diffusive_2_best_{epoch}.pth'))
+                torch.save(gen_non_diffusive_1to2.state_dict(), os.path.join(exp_path, f'gen_non_diffusive_1to2_best_{epoch}.pth'))
+                torch.save(gen_non_diffusive_2to1.state_dict(), os.path.join(exp_path, f'gen_non_diffusive_2to1_best_{epoch}.pth'))
+                print(f"Saved best checkpoint for epoch {epoch} (PSNR: {avg_psnr:.4f})")
 
-        for iteration, (x_val , y_val) in enumerate(data_loader_val): 
-        
-            real_data = x_val.to(device, non_blocking=True)
-            source_data = y_val.to(device, non_blocking=True)
-            
-            x1_t = torch.cat((torch.randn_like(real_data),source_data),axis=1)
-            #diffusion steps
-            fake_sample1 = sample_from_model(pos_coeff, gen_diffusive_1, args.num_timesteps, x1_t, T, args)            
-            fake_sample1 = to_range_0_1(fake_sample1) ; fake_sample1 = fake_sample1/fake_sample1.mean()
-            real_data = to_range_0_1(real_data) ; real_data = real_data/real_data.mean()
+                if args.use_ema:
+                    optimizer_gen_diffusive_1.swap_parameters_with_ema(store_params_in_ema=True)
+                    optimizer_gen_diffusive_2.swap_parameters_with_ema(store_params_in_ema=True)
+                    optimizer_gen_non_diffusive_1to2.swap_parameters_with_ema(store_params_in_ema=True)
+                    optimizer_gen_non_diffusive_2to1.swap_parameters_with_ema(store_params_in_ema=True)
 
-            fake_sample1=fake_sample1.cpu().numpy()
-            real_data=real_data.cpu().numpy()
-            val_l1_loss[0,epoch,iteration]=abs(fake_sample1 -real_data).mean()
-            
-            val_psnr_values[0,epoch, iteration] = psnr(real_data,fake_sample1, data_range=real_data.max())
+            # Remove old checkpoints not in top 5
+            for old_epoch, _ in sorted_checkpoints[5:]:
+                for suffix in ['gen_diffusive_1_best_', 'gen_diffusive_2_best_', 'gen_non_diffusive_1to2_best_', 'gen_non_diffusive_2to1_best_']:
+                    old_file = os.path.join(exp_path, f'{suffix}{old_epoch}.pth')
+                    if os.path.exists(old_file):
+                        os.remove(old_file)
+                        print(f"Removed old checkpoint: {os.path.basename(old_file)}")
+                del best_checkpoints[old_epoch]
 
-        for iteration, (y_val , x_val) in enumerate(data_loader_val): 
-        
-            real_data = x_val.to(device, non_blocking=True)
-            source_data = y_val.to(device, non_blocking=True)
-            
-            x1_t = torch.cat((torch.randn_like(real_data),source_data),axis=1)
-            #diffusion steps
-            fake_sample1 = sample_from_model(pos_coeff, gen_diffusive_1, args.num_timesteps, x1_t, T, args)
-
-            
-            fake_sample1 = to_range_0_1(fake_sample1) ; fake_sample1 = fake_sample1/fake_sample1.mean()
-            real_data = to_range_0_1(real_data) ; real_data = real_data/real_data.mean()
-            
-            fake_sample1=fake_sample1.cpu().numpy()
-            real_data=real_data.cpu().numpy()
-            val_l1_loss[1,epoch,iteration]=abs(fake_sample1 -real_data).mean()
-            
-            val_psnr_values[1,epoch, iteration] = psnr(real_data,fake_sample1, data_range=real_data.max())
-
-        print(np.nanmean(val_psnr_values[0,epoch,:]))
-        print(np.nanmean(val_psnr_values[1,epoch,:]))
         np.save('{}/val_l1_loss.npy'.format(exp_path), val_l1_loss)
-        np.save('{}/val_psnr_values.npy'.format(exp_path), val_psnr_values)               
+        np.save('{}/val_psnr_values.npy'.format(exp_path), val_psnr_values)
+
+    # Close TensorBoard writer
+    if rank == 0:
+        writer.close()
 
 
 def init_processes(rank, size, fn, args):
     """ Initialize the distributed environment. """
-    os.environ['MASTER_ADDR'] = args.master_address
-    os.environ['MASTER_PORT'] = args.port_num
     torch.cuda.set_device(args.local_rank)
     gpu = args.local_rank
-    dist.init_process_group(backend='nccl', init_method='env://', rank=rank, world_size=size)
+    if args.use_ddp:
+        os.environ['MASTER_ADDR'] = args.master_address
+        os.environ['MASTER_PORT'] = args.port_num
+        dist.init_process_group(backend='nccl', init_method='env://', rank=rank, world_size=size)
     fn(rank, gpu, args)
-    dist.barrier()
-    cleanup()  
+    if args.use_ddp:
+        dist.barrier()
+        cleanup()  
 
 def cleanup():
-    dist.destroy_process_group()    
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()    
 #%%
 if __name__ == '__main__':
     parser = argparse.ArgumentParser('syndiff parameters')
@@ -734,6 +921,8 @@ if __name__ == '__main__':
                         help='seed used for initialization')
     
     parser.add_argument('--resume', action='store_true',default=False)
+    parser.add_argument('--resume_path', type=str, default=None,
+                        help='experiment folder path containing content.pth for resume')
     
     parser.add_argument('--image_size', type=int, default=32,
                             help='size of image')
@@ -836,13 +1025,18 @@ if __name__ == '__main__':
                         help='contrast selection for model')
     parser.add_argument('--port_num', type=str, default='6021',
                         help='port selection for code')
+    parser.add_argument('--no_ddp', action='store_true', default=False,
+                        help='disable DistributedDataParallel and run single-process training')
+    parser.add_argument('--slice_as_sagittal', action='store_true', default=False,
+                        help='slice 3D volume as sagittal instead of axial')
 
-   
+
     args = parser.parse_args()
+    args.use_ddp = not args.no_ddp
     args.world_size = args.num_proc_node * args.num_process_per_node
     size = args.num_process_per_node
 
-    if size > 1:
+    if args.use_ddp and size > 1:
         processes = []
         for rank in range(size):
             args.local_rank = rank
@@ -857,5 +1051,4 @@ if __name__ == '__main__':
         for p in processes:
             p.join()
     else:
-        
         init_processes(0, size, train_syndiff, args)

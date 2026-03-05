@@ -61,12 +61,15 @@ class EMA(Optimizer):
 
         return retval
 
+    def state_dict(self):
+        return self.optimizer.state_dict()
+
     def load_state_dict(self, state_dict):
-        super(EMA, self).load_state_dict(state_dict)
+        self.optimizer.load_state_dict(state_dict)
         # load_state_dict loads the data to self.state and self.param_groups. We need to pass this data to
-        # the underlying optimizer too.
-        self.optimizer.state = self.state
-        self.optimizer.param_groups = self.param_groups
+        # the EMA wrapper too.
+        self.state = self.optimizer.state
+        self.param_groups = self.optimizer.param_groups
 
     def swap_parameters_with_ema(self, store_params_in_ema):
         """ This function swaps parameters with their ema values. It records original parameters in the ema
